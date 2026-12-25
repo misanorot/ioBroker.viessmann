@@ -21,7 +21,14 @@ let setcommands = [];
 //helpers for timeout
 let pollingTimer = null;
 let reconnectTimer = null;
+let reconnectPending = false;
+let commandTimer = null;
 let isWaiting = false;
+
+//max. time to wait for the answer of a single command
+const COMMAND_TIMEOUT = 40000;
+//short reconnect delay if the connection was up before
+const FAST_RECONNECT = 10000;
 
 const client = new net.Socket();
 const parser = new xml2js.Parser();
@@ -67,6 +74,7 @@ class Viessmann extends utils.Adapter {
             // Here you must clear all timeouts or intervals that may still be active
             this.clearTimeout(pollingTimer);
             this.clearTimeout(reconnectTimer);
+            this.clearTimeout(commandTimer);
             this.log.info('cleaned everything up...');
             callback();
         } catch (e) {
@@ -611,6 +619,22 @@ class Viessmann extends utils.Adapter {
     //###########################################################################################################
 
     //######POLLING##############################################################################################
+    writeCommand(cmd) {
+        client.write(`${cmd}\n`);
+        isWaiting = true;
+        this.clearTimeout(commandTimer);
+        commandTimer = this.setTimeout(() => {
+            this.log.warn(`No answer to "${cmd}" within ${COMMAND_TIMEOUT} ms, restart connection!`);
+            this.setState('info.timeout_connection', true, true);
+            this.reconnectSystem(FAST_RECONNECT);
+        }, COMMAND_TIMEOUT);
+    }
+
+    commandDone() {
+        isWaiting = false;
+        this.clearTimeout(commandTimer);
+    }
+
     stepPolling() {
         if (isWaiting) {
             this.log.warn(`Wait for feedback from Vcontrold...`);
@@ -624,8 +648,7 @@ class Viessmann extends utils.Adapter {
         if (setcommands.length > 0) {
             const cmd = setcommands.shift();
             this.log.debug(`Set command: ${cmd}`);
-            client.write(`${cmd}\n`);
-            isWaiting = true;
+            this.writeCommand(cmd);
             return;
         }
 
@@ -661,8 +684,7 @@ class Viessmann extends utils.Adapter {
         } else {
             this.log.debug(`Next poll: ${toPoll[step].command}  (For Object: ${step})`);
             toPoll[step].lastPoll = Date.now();
-            client.write(`${toPoll[step].command}\n`);
-            isWaiting = true;
+            this.writeCommand(toPoll[step].command);
         }
     }
     //###########################################################################################################
@@ -686,7 +708,7 @@ class Viessmann extends utils.Adapter {
                     obj.command = this.config.gets[i].command;
                     obj.description = this.config.gets[i].description;
                     obj.polling = this.config.gets[i].polling;
-                    obj.lastpoll = 0;
+                    obj.lastPoll = 0;
                     toPoll[i] = obj;
                 }
             }
@@ -735,8 +757,8 @@ class Viessmann extends utils.Adapter {
 
         this.log.info(`Connecting...`);
         client.setTimeout(time_out);
+        this.commandDone();
         client.connect(port, ip);
-        isWaiting = false;
     }
 
     getReconnectTime() {
@@ -753,7 +775,13 @@ class Viessmann extends utils.Adapter {
         if (this.ready == false) {
             return;
         }
+        // destroy() emits "close", which must not replace a reconnect that is already scheduled
+        if (reconnectPending) {
+            return;
+        }
+        reconnectPending = true;
         client.destroy();
+        this.commandDone();
         this.clearTimeout(pollingTimer);
         this.clearTimeout(reconnectTimer);
         if (reconnect == null) {
@@ -761,6 +789,7 @@ class Viessmann extends utils.Adapter {
         }
         this.log.info(`Reconnecting in ${reconnect} ms.`);
         reconnectTimer = this.setTimeout(() => {
+            reconnectPending = false;
             this.connectSystem();
         }, reconnect);
     }
@@ -814,7 +843,7 @@ class Viessmann extends utils.Adapter {
 
             if (ok.test(data)) {
                 this.log.debug('Send command okay!');
-                isWaiting = false;
+                this.commandDone();
                 this.stepPolling();
             } else if (fail.test(data) && step !== 'heartbeat') {
                 this.log.warn(`Vctrld send ERROR: ${data}`);
@@ -824,7 +853,7 @@ class Viessmann extends utils.Adapter {
                     this.log.warn('Vctrld send too many errors, restart connection!');
                     this.reconnectSystem(10000);
                 } else {
-                    isWaiting = false;
+                    this.commandDone();
                     this.stepPolling();
                 }
             } else if (data == 'vctrld>') {
@@ -832,12 +861,12 @@ class Viessmann extends utils.Adapter {
             } else if (step == -1) {
                 return;
             } else if (step == 'heartbeat') {
-                isWaiting = false;
+                this.commandDone();
                 this.stepPolling();
             } else if (step == '') {
                 return;
             } else {
-                isWaiting = false;
+                this.commandDone();
                 this.log.debug(`Received: ${data}`);
                 err_count = 0;
                 if (vctrld.test(data)) {
